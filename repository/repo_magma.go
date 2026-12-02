@@ -894,7 +894,57 @@ func openMagmaRepository(
 		}
 	}
 
+	if m_repo.keyStoreCallbacks != nil {
+		m_repo.initCurrentKeyFromMagma()
+	}
+
 	return m_repo, nil
+}
+
+// initCurrentKeyFromMagma records the key Magma encrypts with, so RefreshKeys compares
+// against it. On recovery it is the key adopted while reading the stores in
+// MKV_Open. On a new repo no key is adopted yet; reading it makes Magma adopt
+// the active key now (go_global_get_encryption_key for an empty keyID)
+func (m_repo *Magma_Repository) initCurrentKeyFromMagma() {
+	keyID, err := m_repo.magmaCurrentKeyID()
+	if err != nil {
+		log.Current.Warnf("MagmaRepository::initCurrentKeyFromMagma:: failed to read current encryption key: %v", err)
+		return
+	}
+
+	m_repo.dekCacheMu.Lock()
+	m_repo.currentKeyID = keyID
+	if cached, ok := m_repo.dekCache[keyID]; ok {
+		m_repo.currentDEK = cached
+	}
+	m_repo.dekCacheMu.Unlock()
+
+	log.Current.Infof("MagmaRepository::initCurrentKeyFromMagma:: current encryption key %q", keyID)
+
+	// Report every key in use (current + any still referenced by data); RefreshKeys
+	// reports a key only when it switches to it
+	if _, err := m_repo.GetInuseKeys(); err != nil {
+		log.Current.Warnf("MagmaRepository::initCurrentKeyFromMagma:: error reporting in-use keys: %v", err)
+	}
+}
+
+// magmaCurrentKeyID returns the id of the key Magma encrypts with, "" for unencrypted
+func (m_repo *Magma_Repository) magmaCurrentKeyID() (string, error) {
+	var dek MagmaDEK
+	cstatus := C.MKV_GetCurrentEncryptionKey(m_repo.mInst, &dek)
+	if err := translateMagmaErrToStoreErr(cstatus); err != nil {
+		return "", err
+	}
+
+	keyID := C.GoString(dek.id)
+	// Magma allocates these with new[] (magmaAlloc); MKV_Free releases them
+	C.MKV_Free(MagmaStringBuf{data: dek.id, len: C.strlen(dek.id) + 1})
+	C.MKV_Free(MagmaStringBuf{data: dek.cipher, len: C.strlen(dek.cipher) + 1})
+	C.MKV_Free(dek.key) // no-op for the unencrypted key (nil, 0)
+	if keyID == C.GoString(C.getUnencryptedDEK().id) {
+		keyID = ""
+	}
+	return keyID, nil
 }
 
 func (m_repo *Magma_Repository) Close() {
@@ -1722,6 +1772,12 @@ func (m_repo *Magma_Repository) getOrCreateDEK(key *EarKey) *MagmaDEK {
 // DropKeys implements [IEaRExtension] drop keys callback to remove data encrypted using keyID
 // The expectation is that the data will be re-written with current active encryption key
 func (m_repo *Magma_Repository) DropKeys(keyIDs []KeyID) error {
+	// Magma cannot drop its current key. Switch to the active key first, in case
+	// a key update failed or was skipped (RefreshKeys is a no-op if already on it)
+	if err := m_repo.RefreshKeys(); err != nil {
+		return err
+	}
+
 	m_repo.Lock()
 	defer m_repo.Unlock()
 
@@ -1879,6 +1935,9 @@ func (m_repo *Magma_Repository) RefreshKeys() error {
 			}
 			C.je_free(unsafe.Pointer(dek))
 			delete(m_repo.dekCache, keyID)
+			if dek == m_repo.currentDEK {
+				m_repo.currentDEK = nil // don't leave it pointing at freed memory
+			}
 			log.Current.Debugf("MagmaRepository::RefreshKeys:: freed unused key %s", keyID)
 		}
 	}
@@ -1890,11 +1949,40 @@ func (m_repo *Magma_Repository) RefreshKeys() error {
 		m_repo.getOrCreateDEK(k)
 	}
 
-	// Detect active key change and notify Magma
-	if activeKeyID != m_repo.currentKeyID {
-		m_repo.dekCacheMu.RLock()
-		dek, ok := m_repo.dekCache[activeKeyID]
-		m_repo.dekCacheMu.RUnlock()
+	// Compare against the key Magma encrypts with, not just the one recorded:
+	// the record goes stale if reading it at open failed. If it can't be read
+	// now, switch anyway (setting the current key again is harmless)
+	magmaKeyID, err := m_repo.magmaCurrentKeyID()
+	if err != nil {
+		log.Current.Warnf("MagmaRepository::RefreshKeys:: failed to read current encryption key: %v", err)
+	} else if magmaKeyID != m_repo.currentKeyID {
+		log.Current.Warnf("MagmaRepository::RefreshKeys:: current key %q, recorded %q",
+			magmaKeyID, m_repo.currentKeyID)
+		m_repo.dekCacheMu.Lock()
+		m_repo.currentKeyID = magmaKeyID
+		m_repo.currentDEK = m_repo.dekCache[magmaKeyID] // nil if not cached
+		m_repo.dekCacheMu.Unlock()
+
+		// The report at open may have failed too; a switch below reports only the new key
+		if err := m_repo.keyStoreCallbacks.SetInuseKeys(magmaKeyID); err != nil {
+			log.Current.Warnf("MagmaRepository::RefreshKeys:: error setting in-use key %s: %v",
+				magmaKeyID, err)
+		}
+	}
+
+	// Detect active key change and notify Magma. If Magma's key could not be read
+	// (err), currentKeyID may be stale, so set the active key anyway (harmless if same)
+	if err != nil || activeKeyID != m_repo.currentKeyID {
+
+		// ns_server sends the unencrypted key ("") only as the active key id, never in
+		// the key list, so it is not cached
+		// Use the static unencrypted DEK for it, other keys come from the cache filled above
+		dek, ok := C.getUnencryptedDEK(), true
+		if activeKeyID != "" {
+			m_repo.dekCacheMu.RLock()
+			dek, ok = m_repo.dekCache[activeKeyID]
+			m_repo.dekCacheMu.RUnlock()
+		}
 
 		if ok && dek != nil {
 			cstatus := C.MKV_SetCurrentEncryptionKey(m_repo.mInst, dek)
@@ -1920,6 +2008,11 @@ func (m_repo *Magma_Repository) RefreshKeys() error {
 			}
 
 			log.Current.Infof("MagmaRepository::RefreshKeys:: set current key to %s", activeKeyID)
+		} else {
+			err := fmt.Errorf("no DEK for active key %q, current key stays %q",
+				activeKeyID, m_repo.currentKeyID)
+			log.Current.Errorf("MagmaRepository::RefreshKeys:: %v", err)
+			return err
 		}
 	}
 
