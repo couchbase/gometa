@@ -96,11 +96,8 @@ func init() {
 }
 
 func defaultMagmaCfg() *MagmaShardConfig {
-	numFlushers := uint64_t(1)
 	cfg := C.MKV_DefaultConfig()
 	cfg.EnableWAL = 1
-	cfg.NumFlushers = numFlushers
-	cfg.NumCompactors = numFlushers * 4
 	cfg.StatsSamplePeriodSecs = 300
 	cfg.MemoryQuota = 4 * 1024 * 1024
 	cfg.EnableAutoCheckpointing = 1
